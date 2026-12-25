@@ -1,0 +1,109 @@
+package io.github.himanshujain112.skytaps.control
+
+import android.app.KeyguardManager
+import android.graphics.Rect
+import android.view.accessibility.AccessibilityNodeInfo
+import io.github.himanshujain112.skytaps.chat.UserNotice
+
+internal class LiveScreen(val view: Screen, val controls: List<AccessibilityNodeInfo>, val allowImage: Boolean)
+
+private val restricted = setOf(
+    "com.android.systemui", "com.android.permissioncontroller", "com.google.android.permissioncontroller",
+    "com.android.systemui.accessibility"
+)
+
+internal fun PhoneService.readScreen(): LiveScreen {
+    if (getSystemService(KeyguardManager::class.java).isKeyguardLocked)
+        throw UserNotice("Unlock the phone first.")
+    val root = rootInActiveWindow ?: throw UserNotice("No active app. Open an app and try again.")
+    val app = root.packageName?.toString() ?: throw UserNotice("App unavailable.")
+    if (app == packageName || app in restricted) throw UserNotice("Controls are paused on this protected OS screen.")
+    val controls = mutableListOf<AccessibilityNodeInfo>()
+    val items = mutableListOf<Item>()
+    var count = 0
+    var allowImage = true
+    // Visit the complete exposed window before releasing any labels to the planner.
+    // Redact password fields instead of blocking unrelated controls on the same screen.
+    fun visit(node: AccessibilityNodeInfo, depth: Int): String {
+        if (++count > 2500 || depth > 48) throw UserNotice("This screen is too complex. Try a simpler view.")
+        if (node.isPassword) {
+            if (node.isVisibleToUser) {
+                allowImage = false
+                if (items.size < 120) {
+                    val rect = Rect().also(node::getBoundsInScreen)
+                    items.add(Item("Password field", false, false, false, rect.flattenToString(),
+                        node.viewIdResourceName.orEmpty(), "protected", null, false, "", false, null, password = true))
+                    controls.add(node)
+                }
+            }
+            return ""
+        }
+        val active = node.isVisibleToUser && node.isEnabled
+        val tap = active && node.isClickable
+        val supportsSetText = node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT }
+        val edit = active && (node.isEditable || supportsSetText ||
+            node.className?.toString()?.endsWith("EditText") == true)
+        val scroll = active && node.isScrollable
+        val hold = active && node.isLongClickable
+        var label = if (node.isVisibleToUser) {
+            (node.contentDescription ?: node.hintText ?: if (!edit) node.text else null)
+                ?.toString()?.trim()?.take(100).orEmpty()
+        } else ""
+        if (edit && label.isBlank()) label = "Text field"
+        val ownLabel = label.isNotBlank()
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            val childLabel = visit(child, depth + 1)
+            if (label.isBlank() && !scroll) label = childLabel
+        }
+        if (node.isVisibleToUser && (tap || edit || scroll || hold || ownLabel)) {
+            // Keep room for the parent scroll region and the app toolbar even on a long web page.
+            if (items.size >= 120 || items.size >= 90 && !scroll && !edit && !tap) return label
+            val rect = Rect().also(node::getBoundsInScreen)
+            @Suppress("DEPRECATION") // isChecked works on every supported version.
+            val state = when {
+                node.isCheckable -> if (node.isChecked) "checked" else "unchecked"
+                edit && node.isFocused -> "focused"
+                node.isSelected -> "selected"
+                node.isFocused -> "focused"
+                else -> ""
+            }
+            val id = node.viewIdResourceName.orEmpty()
+            val fieldValue = if (edit && !node.isShowingHintText) node.text?.toString() else null
+            val link = tap && (node.extras.getCharSequence("AccessibilityNodeInfo.roleDescription")
+                ?.toString()?.equals("link", ignoreCase = true) == true || node.className == "android.webkit.Link")
+            val directions = if (scroll) node.actionList.mapNotNull {
+                when (it) {
+                    AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP -> "up"
+                    AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN -> "down"
+                    AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT -> "left"
+                    AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT -> "right"
+                    else -> null
+                }
+            }.sorted().joinToString(" ") else ""
+            val row = if (tap) node.collectionItemInfo?.rowIndex?.takeIf { it >= 0 } else null
+            items.add(Item(label, tap, edit, scroll, rect.flattenToString(), id, state, fieldValue, link, directions, hold, row))
+            controls.add(node)
+        }
+        return label
+    }
+    visit(root, 0)
+    if (items.isEmpty()) throw UserNotice("No readable controls in this app.")
+    return LiveScreen(Screen(app, root.windowId, items), controls, allowImage)
+}
+
+/** Fast shallow check so live capture skips password screens without scanning 2500 nodes twice. */
+internal fun PhoneService.hasVisiblePasswordField(): Boolean {
+    val root = rootInActiveWindow ?: return false
+    val queue = ArrayDeque<AccessibilityNodeInfo>()
+    queue.add(root)
+    var seen = 0
+    while (queue.isNotEmpty() && seen++ < 280) {
+        val node = queue.removeFirst()
+        if (node.isPassword && node.isVisibleToUser) return true
+        for (i in 0 until node.childCount) {
+            node.getChild(i)?.let(queue::addLast)
+        }
+    }
+    return false
+}
