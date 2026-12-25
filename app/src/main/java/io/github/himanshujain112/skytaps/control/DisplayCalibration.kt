@@ -62,8 +62,8 @@ internal object DisplayCalibration {
      * - Excludes giant root containers covering >55% of the screen span.
      * - For raw coordinate taps (tolerancePx == 0f): snaps ONLY when strictly inside a compact
      *   control (within [maxSnapWidthPx] x [maxSnapHeightPx]), preserving exact canvas/custom coords.
-     * - For vision taps (goalHint non-blank): prefers label-matching nodes and never snaps across
-     *   an edge gap onto a control whose label contradicts [goalHint].
+     * - For vision taps (goalHint non-blank): snaps only to a matching accessible label; otherwise
+     *   preserves the model's exact point instead of centering a different or unknown control.
      */
     fun snapToClickableTarget(
         raw: ScreenPoint,
@@ -116,22 +116,16 @@ internal object DisplayCalibration {
             if (best != null) {
                 val (idx, item, box) = best
                 val matched = goalTokens.isNotEmpty() && labelScore(item.label, goalTokens) > 0
-                // If vision gave a goalHint and a large unlabeled/mismatched container contains raw,
-                // keep the exact raw coordinate instead of jumping to the container's geometric center!
-                val mismatchWide = goalTokens.isNotEmpty() && !matched &&
-                    item.label.isNotBlank() && labelScore(item.label, goalTokens) == 0 &&
-                    (box.width > maxSnapWidthPx * 0.65 || box.height > maxSnapHeightPx * 0.65)
-                return if (mismatchWide) {
-                    SnappedTarget(raw, null, "", null, labelMatched = false)
-                } else {
-                    SnappedTarget(
-                        ScreenPoint(box.centerX.toFloat(), box.centerY.toFloat()),
-                        box,
-                        item.label,
-                        idx,
-                        labelMatched = matched
-                    )
+                if (goalTokens.isNotEmpty() && !matched) {
+                    return SnappedTarget(raw, null, "", null, labelMatched = false)
                 }
+                return SnappedTarget(
+                    ScreenPoint(box.centerX.toFloat(), box.centerY.toFloat()),
+                    box,
+                    item.label,
+                    idx,
+                    labelMatched = matched
+                )
             }
         }
 
@@ -140,7 +134,7 @@ internal object DisplayCalibration {
             val nearest = eligible.mapNotNull { entry ->
                 val (_, item, box) = entry
                 val score = if (goalTokens.isNotEmpty()) labelScore(item.label, goalTokens) else 0
-                if (goalTokens.isNotEmpty() && item.label.isNotBlank() && score == 0) {
+                if (goalTokens.isNotEmpty() && score == 0) {
                     return@mapNotNull null
                 }
                 val dx = when {

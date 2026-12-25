@@ -173,8 +173,8 @@ internal class ActionCursor(context: Context) : View(context) {
         val display = DisplayCalibration.realBounds(context)
         scrollBy = 0f
         animateTo(
-            targetX = x.coerceIn(display.left.toFloat(), display.right.toFloat()),
-            targetY = y.coerceIn(display.top.toFloat(), display.bottom.toFloat()),
+            targetX = x.coerceIn(display.left.toFloat(), (display.right - 1).coerceAtLeast(display.left).toFloat()),
+            targetY = y.coerceIn(display.top.toFloat(), (display.bottom - 1).coerceAtLeast(display.top).toFloat()),
             snap = snap,
             mode = mode,
             fromRight = fromRight,
@@ -227,6 +227,8 @@ internal class ActionCursor(context: Context) : View(context) {
 
     fun tracePath(points: List<ScreenPoint>, durationMs: Long) {
         if (points.size < 2) return
+        val display = DisplayCalibration.realBounds(context)
+        val visiblePoints = points.map { GestureMath.clampToBounds(it, display) }
         removeCallbacks(returnRunnable)
         animation?.cancel()
         scrollBy = 0f
@@ -235,21 +237,21 @@ internal class ActionCursor(context: Context) : View(context) {
         cursorAlpha = 1f
         pulse = 0f
         trail.clear()
-        endX = points.last().x
-        endY = points.last().y
-        xPos = points.first().x
-        yPos = points.first().y
+        endX = visiblePoints.last().x
+        endY = visiblePoints.last().y
+        xPos = visiblePoints.first().x
+        yPos = visiblePoints.first().y
         recordTrail(xPos, yPos)
         ensureAttached()
         val clamped = durationMs.coerceIn(120L, 4000L)
-        animation = ValueAnimator.ofFloat(0f, (points.size - 1).toFloat()).apply {
+        animation = ValueAnimator.ofFloat(0f, (visiblePoints.size - 1).toFloat()).apply {
             duration = clamped
             addUpdateListener {
                 val f = it.animatedValue as Float
-                val idx = f.toInt().coerceIn(0, points.size - 2)
+                val idx = f.toInt().coerceIn(0, visiblePoints.size - 2)
                 val local = f - idx
-                val a = points[idx]
-                val b = points[idx + 1]
+                val a = visiblePoints[idx]
+                val b = visiblePoints[idx + 1]
                 xPos = a.x + (b.x - a.x) * local
                 yPos = a.y + (b.y - a.y) * local
                 recordTrail(xPos, yPos)

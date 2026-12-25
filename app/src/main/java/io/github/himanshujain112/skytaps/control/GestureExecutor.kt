@@ -22,6 +22,26 @@ internal object GestureMath {
         return ScreenPoint(x.toFloat(), y.toFloat())
     }
 
+    fun clampToBounds(point: ScreenPoint, bounds: Box): ScreenPoint = ScreenPoint(
+        point.x.coerceIn(bounds.left.toFloat(), (bounds.right - 1).coerceAtLeast(bounds.left).toFloat()),
+        point.y.coerceIn(bounds.top.toFloat(), (bounds.bottom - 1).coerceAtLeast(bounds.top).toFloat())
+    )
+
+    fun pinchStrokes(
+        center: ScreenPoint,
+        direction: String,
+        spreadPx: Float,
+        bounds: Box
+    ): Pair<Pair<ScreenPoint, ScreenPoint>, Pair<ScreenPoint, ScreenPoint>> {
+        val localCenter = ScreenPoint(center.x - bounds.left, center.y - bounds.top)
+        val local = ShapeMath.pinchStrokes(localCenter, direction, spreadPx, bounds.width, bounds.height)
+        fun physical(point: ScreenPoint) = clampToBounds(
+            ScreenPoint(point.x + bounds.left, point.y + bounds.top), bounds
+        )
+        return (physical(local.first.first) to physical(local.first.second)) to
+            (physical(local.second.first) to physical(local.second.second))
+    }
+
     fun parseCoords(text: String, expectedCount: Int, width: Int, height: Int): List<ScreenPoint>? {
         val parts = text.split(',', ';', ' ').mapNotNull { it.trim().toDoubleOrNull() }
         if (parts.size != expectedCount * 2) return null
@@ -105,8 +125,9 @@ internal class GestureExecutor(private val service: AccessibilityService) {
     }
 
     suspend fun tapAt(point: ScreenPoint, screen: Screen? = null, durationMs: Long = 55L): Boolean {
-        guardProtectedBounds(listOf(point), screen)
-        val path = Path().apply { moveTo(point.x, point.y) }
+        val target = GestureMath.clampToBounds(point, bounds)
+        guardProtectedBounds(listOf(target), screen)
+        val path = Path().apply { moveTo(target.x, target.y) }
         return dispatch(path, durationMs.coerceIn(25L, 250L))
     }
 
@@ -117,8 +138,9 @@ internal class GestureExecutor(private val service: AccessibilityService) {
     }
 
     suspend fun longPressAt(point: ScreenPoint, screen: Screen? = null, durationMs: Long = 650L): Boolean {
-        guardProtectedBounds(listOf(point), screen)
-        val path = Path().apply { moveTo(point.x, point.y) }
+        val target = GestureMath.clampToBounds(point, bounds)
+        guardProtectedBounds(listOf(target), screen)
+        val path = Path().apply { moveTo(target.x, target.y) }
         return dispatch(path, durationMs.coerceIn(450L, 2500L))
     }
 
@@ -134,11 +156,14 @@ internal class GestureExecutor(private val service: AccessibilityService) {
     suspend fun drawStrokes(segments: List<StrokeSegment>, screen: Screen? = null, durationPerStrokeMs: Long = 380L): Boolean {
         val valid = segments.filter { it.points.size >= 2 }
         if (valid.isEmpty()) return false
-        guardProtectedBounds(valid.flatMap { it.points }, screen)
+        val safeSegments = valid.take(8).map { segment ->
+            segment.copy(points = segment.points.map { GestureMath.clampToBounds(it, bounds) })
+        }
+        guardProtectedBounds(safeSegments.flatMap { it.points }, screen)
         val builder = GestureDescription.Builder()
         var offset = 0L
         val dur = durationPerStrokeMs.coerceIn(120L, 2500L)
-        for (segment in valid.take(8)) {
+        for (segment in safeSegments) {
             val path = Path().apply {
                 moveTo(segment.points.first().x.roundToInt().toFloat(), segment.points.first().y.roundToInt().toFloat())
                 for (i in 1 until segment.points.size) {
@@ -158,7 +183,8 @@ internal class GestureExecutor(private val service: AccessibilityService) {
         spreadPx: Float = minOf(width, height) * 0.28f,
         durationMs: Long = 420L
     ): Boolean {
-        val strokes = ShapeMath.pinchStrokes(center, direction, spreadPx, width, height)
+        val display = bounds
+        val strokes = GestureMath.pinchStrokes(center, direction, spreadPx, display)
         val (f1a, f1b) = strokes.first
         val (f2a, f2b) = strokes.second
         guardProtectedBounds(listOf(center, f1a, f1b, f2a, f2b), screen)
@@ -174,11 +200,12 @@ internal class GestureExecutor(private val service: AccessibilityService) {
 
     private suspend fun stroke(points: List<ScreenPoint>, screen: Screen?, durationMs: Long): Boolean {
         if (points.size < 2) return false
-        guardProtectedBounds(points, screen)
+        val safePoints = points.map { GestureMath.clampToBounds(it, bounds) }
+        guardProtectedBounds(safePoints, screen)
         val path = Path().apply {
-            moveTo(points.first().x.roundToInt().toFloat(), points.first().y.roundToInt().toFloat())
-            for (i in 1 until points.size) {
-                lineTo(points[i].x.roundToInt().toFloat(), points[i].y.roundToInt().toFloat())
+            moveTo(safePoints.first().x.roundToInt().toFloat(), safePoints.first().y.roundToInt().toFloat())
+            for (i in 1 until safePoints.size) {
+                lineTo(safePoints[i].x.roundToInt().toFloat(), safePoints[i].y.roundToInt().toFloat())
             }
         }
         return dispatch(path, durationMs)

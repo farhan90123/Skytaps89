@@ -121,6 +121,28 @@ class DisplayCalibrationTest {
     }
 
     @Test
+    fun goalHintKeepsExactVisionPointInsideDifferentlyLabeledControl() {
+        val screen = Screen(
+            app = "com.example.app",
+            window = 1,
+            items = listOf(
+                item("Root", "0 0 1000 2000"),
+                item("Cancel", "400 500 600 580")
+            )
+        )
+        val raw = ScreenPoint(425f, 520f)
+        val result = DisplayCalibration.snapToClickableTarget(
+            raw = raw,
+            screen = screen,
+            tolerancePx = 28f,
+            goalHint = "Install"
+        )
+        assertNull(result.snapBox)
+        assertEquals(raw.x, result.point.x, 0f)
+        assertEquals(raw.y, result.point.y, 0f)
+    }
+
+    @Test
     fun rawCoordinateTapDoesNotSnapOutsideOrIntoLargeCards() {
         val screen = Screen(
             app = "com.example.app",

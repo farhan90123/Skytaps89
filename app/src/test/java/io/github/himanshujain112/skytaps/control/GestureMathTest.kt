@@ -14,6 +14,23 @@ class GestureMathTest {
         assertEquals(0f, clamped.y, 0.5f)
     }
 
+    @Test fun clampsGesturePointsToExclusiveDisplayEdgesAndNonZeroOrigins() {
+        val bounds = Box(100, 40, 1100, 2040)
+        val clamped = GestureMath.clampToBounds(ScreenPoint(1200f, -10f), bounds)
+        assertEquals(1099f, clamped.x, 0f)
+        assertEquals(40f, clamped.y, 0f)
+    }
+
+    @Test fun pinchStrokesPreserveNonZeroDisplayOrigin() {
+        val bounds = Box(100, 50, 1180, 2450)
+        val local = ShapeMath.pinchStrokes(ScreenPoint(500f, 950f), "out", 300f, 1080, 2400)
+        val physical = GestureMath.pinchStrokes(ScreenPoint(600f, 1000f), "out", 300f, bounds)
+        assertEquals(local.first.first.x + 100f, physical.first.first.x, 0f)
+        assertEquals(local.first.first.y + 50f, physical.first.first.y, 0f)
+        assertEquals(local.second.second.x + 100f, physical.second.second.x, 0f)
+        assertEquals(local.second.second.y + 50f, physical.second.second.y, 0f)
+    }
+
     @Test fun parsesCoordsAndPolylines() {
         val pts = GestureMath.parseCoords("250, 500, 750, 500", 2, 1000, 2000)
         assertNotNull(pts)
