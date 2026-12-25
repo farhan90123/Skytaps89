@@ -137,8 +137,19 @@ class GeminiKeyPool(private val clock: () -> Long = System::currentTimeMillis) {
         entries.isEmpty() -> 0
         entries.size == 1 -> 1
         else -> {
-            val watchPinned = entries.count { it.pinnedRole == PinnedRole.WATCH }
-            if (watchPinned > 0) watchPinned else entries.size - 1
+            val now = clock()
+            val voiceId = resolveVoiceEntry(now)?.id
+            val watchPinned = entries.count {
+                it.id != voiceId && it.pinnedRole == PinnedRole.WATCH && !it.invalid
+            }
+            if (watchPinned > 0) watchPinned else {
+                val nonVoice = entries.filter {
+                    it.id != voiceId && it.pinnedRole != PinnedRole.FAST_TAP && !it.invalid
+                }.ifEmpty {
+                    entries.filter { it.id != voiceId && !it.invalid }
+                }
+                nonVoice.size.takeIf { it > 0 } ?: 1
+            }
         }
     }
 
@@ -256,18 +267,22 @@ class GeminiKeyPool(private val clock: () -> Long = System::currentTimeMillis) {
         val now = clock()
         val voiceId = resolveVoiceEntry(now)?.id
 
-        val pinnedWatch = entries.filter { it.pinnedRole == PinnedRole.WATCH && !it.invalid && it.cooldownUntilMs <= now }
+        val nonVoiceEntries = entries.filter { it.id != voiceId && !it.invalid }
+        val pinnedWatch = nonVoiceEntries.filter {
+            it.pinnedRole == PinnedRole.WATCH && it.cooldownUntilMs <= now
+        }
         val nonVoice = if (preferNonVoice && entries.size > 1) {
-            entries.filter { it.id != voiceId && it.pinnedRole != PinnedRole.FAST_TAP && !it.invalid && it.cooldownUntilMs <= now }
-                .ifEmpty { entries.filter { it.id != voiceId && !it.invalid && it.cooldownUntilMs <= now } }
+            nonVoiceEntries.filter { it.pinnedRole != PinnedRole.FAST_TAP && it.cooldownUntilMs <= now }
+                .ifEmpty { nonVoiceEntries.filter { it.cooldownUntilMs <= now } }
         } else emptyList()
-        val anyHealthy = entries.filter { !it.invalid && it.cooldownUntilMs <= now }
+        val anyHealthy = nonVoiceEntries.filter { it.cooldownUntilMs <= now }
         val anyValid = entries.filter { !it.invalid }
 
         val candidates = when {
             pinnedWatch.isNotEmpty() -> pinnedWatch
             nonVoice.isNotEmpty() -> nonVoice
             anyHealthy.isNotEmpty() -> anyHealthy
+            nonVoiceEntries.isNotEmpty() -> nonVoiceEntries
             anyValid.isNotEmpty() -> anyValid
             else -> return null
         }

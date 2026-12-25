@@ -323,7 +323,7 @@ private fun GeminiKeyPoolSection(connection: Connection) {
             modifier = Modifier.fillMaxWidth()
         )
         Text(
-            "1 key runs Voice; extra keys power staggered parallel screen watching (~1 update/sec with 5 keys). Encrypted on this device.",
+            "One key shares Voice + Vision. Extra keys rotate screen analysis separately from Voice (~1 fresh frame/sec with 5 keys). Encrypted on this device.",
             color = Subtle, fontSize = 12.sp
         )
         if (!connection.busy) {

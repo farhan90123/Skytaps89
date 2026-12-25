@@ -220,7 +220,7 @@ class ListeningService : Service() {
                             }
                         }
                         try {
-                            engine.run(audio, if (images) service.frames() else emptyFlow(), events)
+                            engine.run(audio, emptyFlow(), events)
                             return@coroutineScope
                         } catch (cancelled: CancellationException) {
                             throw cancelled

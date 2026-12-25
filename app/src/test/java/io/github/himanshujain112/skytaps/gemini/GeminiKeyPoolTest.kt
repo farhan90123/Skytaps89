@@ -69,6 +69,19 @@ class GeminiKeyPoolTest {
     }
 
     @Test
+    fun watchPinnedKeysStillKeepOneKeyReservedForVoice() {
+        val pool = GeminiKeyPool()
+        pool.addKeys(listOf(k1, k2, k3, k4, k5))
+        pool.allEntries().forEach { (id, _) -> pool.setPinnedRole(id, PinnedRole.WATCH) }
+
+        assertEquals(4, pool.visionWorkerCount())
+        assertEquals(k1, pool.pickVoiceKey()?.second)
+        val visionPicks = (1..8).map { pool.pickWatchKey()?.second }
+        assertFalse(visionPicks.contains(k1))
+        assertEquals(listOf(k2, k3, k4, k5, k2, k3, k4, k5), visionPicks)
+    }
+
+    @Test
     fun singleKeyPoolSharesVoiceAndVision() {
         val pool = GeminiKeyPool()
         pool.addKeys(listOf(k1))

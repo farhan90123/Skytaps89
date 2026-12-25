@@ -2,7 +2,6 @@ package io.github.himanshujain112.skytaps.control
 
 import android.app.KeyguardManager
 import io.github.himanshujain112.skytaps.Skytaps
-import io.github.himanshujain112.skytaps.gemini.GeminiKeyPool
 import io.github.himanshujain112.skytaps.intelligence.ActionTraceBus
 import io.github.himanshujain112.skytaps.intelligence.TraceCategory
 import io.github.himanshujain112.skytaps.intelligence.TraceStatus
@@ -12,6 +11,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicInteger
 
 internal data class CachedVisualTarget(
     val label: String,
@@ -62,11 +64,18 @@ internal data class SceneSnapshot(
     }
 }
 
+private data class CapturedSceneFrame(
+    val windowId: Int,
+    val app: String,
+    val frame: VisualFrame,
+    val hash: Long,
+    val capturedAtMs: Long
+)
+
 /**
- * Staggered parallel live screen-watch engine.
- * With 5 API keys (1 voice + 4 vision workers), workers launch at staggered offsets
- * (e.g. t=0s, t=0.8s, t=1.6s, t=2.4s) to keep a fresh ~1 update/sec live vision map in memory.
- * With 1 key, gracefully runs 1 change-gated worker.
+ * Paces fresh screen frames into a bounded set of concurrent scene analyses.
+ * With 5 API keys, one frame is submitted about once a second and the vision keys
+ * rotate independently of the reserved voice key.
  */
 internal class VisionWatchEngine(private val service: PhoneService) {
     private val gemini get() = (service.application as Skytaps).gemini
@@ -75,112 +84,122 @@ internal class VisionWatchEngine(private val service: PhoneService) {
     val latest: StateFlow<SceneSnapshot?> = snapshotFlow.asStateFlow()
 
     private var job: Job? = null
-    @Volatile private var lastCapturedHash: Long? = null
-    @Volatile private var lastCapturedWindow: Int? = null
-    @Volatile private var lastSentTimestamp = 0L
+    @Volatile private var generation = 0L
 
     fun start(scope: CoroutineScope) {
+        if (job?.isActive == true) return
         stop()
         val workerCount = gemini.visionWorkerCount().coerceIn(0, 6)
         if (workerCount == 0) return
-        val intervalMs = GeminiKeyPool.staggerIntervalMs(workerCount, gemini.averageVisionLatencyMs())
+        val runGeneration = generation
         job = scope.launch(Dispatchers.Default) {
-            for (workerId in 0 until workerCount) {
-                launch {
-                    // Phase-offset each worker so completions arrive evenly like a live video feed.
-                    delay(workerId * intervalMs)
-                    workerLoop(workerId, workerCount)
+            val inFlight = AtomicInteger()
+            val snapshotMutex = Mutex()
+            var nextSequence = 0L
+            var appliedSequence = -1L
+            while (currentCoroutineContext().isActive) {
+                val tickStart = System.currentTimeMillis()
+                if (inFlight.get() < workerCount) {
+                    val captured = try {
+                        withContext(Dispatchers.Main.immediate) {
+                            if (!canWatchNow()) return@withContext null
+                            val root = service.rootInActiveWindow ?: return@withContext null
+                            val windowId = root.windowId
+                            val app = root.packageName?.toString().orEmpty()
+                            val frame = service.captureFrameWithHash(windowId, allowCache = false)
+                                ?: return@withContext null
+                            CapturedSceneFrame(
+                                windowId = windowId,
+                                app = app,
+                                frame = frame.first,
+                                hash = frame.second,
+                                capturedAtMs = System.currentTimeMillis()
+                            )
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        ActionTraceBus.record(
+                            TraceCategory.VISION,
+                            "Screen capture could not refresh",
+                            detail = failure.javaClass.simpleName,
+                            status = TraceStatus.FAIL,
+                            keyRole = "Watch"
+                        )
+                        null
+                    }
+                    if (captured != null) {
+                        val sequence = nextSequence++
+                        inFlight.incrementAndGet()
+                        launch(start = CoroutineStart.UNDISPATCHED) {
+                            try {
+                                val analysis = gemini.analyzeScene(captured.frame.jpeg) ?: return@launch
+                                val mapped = analysis.targets.map { target ->
+                                    CachedVisualTarget(
+                                        label = target.label,
+                                        nx = target.x,
+                                        ny = target.y,
+                                        point = DisplayCalibration.normalizedToViewportPx(
+                                            target.x, target.y, captured.frame.viewport
+                                        )
+                                    )
+                                }
+                                snapshotMutex.withLock {
+                                    if (runGeneration == generation && sequence >= appliedSequence) {
+                                        appliedSequence = sequence
+                                        snapshotFlow.value = SceneSnapshot(
+                                            timestampMs = captured.capturedAtMs,
+                                            windowId = captured.windowId,
+                                            app = captured.app,
+                                            frameHash = captured.hash,
+                                            summary = analysis.summary,
+                                            targets = mapped,
+                                            viewport = captured.frame.viewport
+                                        )
+                                        ActionTraceBus.record(
+                                            TraceCategory.VISION,
+                                            "Scene indexed (${mapped.size} targets)",
+                                            detail = analysis.summary,
+                                            latencyMs = (System.currentTimeMillis() - captured.capturedAtMs).toInt(),
+                                            status = TraceStatus.OK,
+                                            keyRole = "Watch"
+                                        )
+                                    }
+                                }
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (failure: Exception) {
+                                ActionTraceBus.record(
+                                    TraceCategory.VISION,
+                                    "Screen watch could not refresh",
+                                    detail = failure.javaClass.simpleName,
+                                    status = TraceStatus.FAIL,
+                                    keyRole = "Watch"
+                                )
+                            } finally {
+                                inFlight.decrementAndGet()
+                            }
+                        }
+                    }
                 }
+                val cadenceMs = settings.current.watchCadenceMs.toLong().coerceIn(400L, 3_000L)
+                delay((cadenceMs - (System.currentTimeMillis() - tickStart)).coerceAtLeast(50L))
             }
         }
     }
 
     fun stop() {
+        generation++
         job?.cancel()
         job = null
         snapshotFlow.value = null
-        lastCapturedHash = null
-        lastCapturedWindow = null
-        lastSentTimestamp = 0L
     }
 
-    fun latestFresh(maxAgeMs: Long = 1800L, windowId: Int? = null): SceneSnapshot? {
+    fun latestFresh(maxAgeMs: Long = 5_000L, windowId: Int? = null): SceneSnapshot? {
         val current = snapshotFlow.value ?: return null
         if (System.currentTimeMillis() - current.timestampMs > maxAgeMs) return null
         if (windowId != null && current.windowId != null && current.windowId != windowId) return null
         return current
-    }
-
-    private suspend fun workerLoop(workerId: Int, workerCount: Int) {
-        while (currentCoroutineContext().isActive) {
-            val userCadence = settings.current.watchCadenceMs.toLong()
-            val dynamicCycle = GeminiKeyPool.staggerIntervalMs(workerCount, gemini.averageVisionLatencyMs())
-                .times(workerCount.coerceAtLeast(1))
-            val cycleMs = maxOf(userCadence, dynamicCycle / workerCount.coerceAtLeast(1))
-                .times(workerCount.coerceAtLeast(1))
-                .coerceIn(700L, 7_500L)
-            val tickStart = System.currentTimeMillis()
-            try {
-                if (canWatchNow()) {
-                    val windowId = service.rootInActiveWindow?.windowId
-                    val app = service.rootInActiveWindow?.packageName?.toString().orEmpty()
-                    val captured = withContext(Dispatchers.Main.immediate) {
-                        service.captureFrameWithHash(windowId)
-                    }
-                    if (captured != null) {
-                        val (frame, hash) = captured
-                        val age = System.currentTimeMillis() - lastSentTimestamp
-                        val changed = windowId != lastCapturedWindow ||
-                            DisplayCalibration.isScreenChanged(lastCapturedHash, hash, threshold = 3)
-                        if (changed || age > 4_500L) {
-                            lastCapturedHash = hash
-                            lastCapturedWindow = windowId
-                            lastSentTimestamp = System.currentTimeMillis()
-                            val callStart = System.currentTimeMillis()
-                            val analysis = gemini.analyzeScene(frame.jpeg)
-                            val latency = (System.currentTimeMillis() - callStart).toInt()
-                            if (analysis != null) {
-                                val mapped = analysis.targets.map { t ->
-                                    CachedVisualTarget(
-                                        label = t.label,
-                                        nx = t.x,
-                                        ny = t.y,
-                                        point = DisplayCalibration.normalizedToViewportPx(t.x, t.y, frame.viewport)
-                                    )
-                                }
-                                val existing = snapshotFlow.value
-                                // Never let a slow older worker overwrite a fresher result.
-                                if (existing == null || tickStart >= existing.timestampMs - 250L) {
-                                    snapshotFlow.value = SceneSnapshot(
-                                        timestampMs = System.currentTimeMillis(),
-                                        windowId = windowId,
-                                        app = app,
-                                        frameHash = hash,
-                                        summary = analysis.summary,
-                                        targets = mapped,
-                                        viewport = frame.viewport
-                                    )
-                                    ActionTraceBus.record(
-                                        TraceCategory.VISION,
-                                        "Scene indexed (${mapped.size} targets)",
-                                        detail = analysis.summary,
-                                        latencyMs = latency,
-                                        status = TraceStatus.OK,
-                                        keyRole = "Watch"
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                // Individual worker errors never stop sibling workers or the voice session.
-            }
-            val elapsed = System.currentTimeMillis() - tickStart
-            delay((cycleMs - elapsed).coerceAtLeast(350L))
-        }
     }
 
     private fun canWatchNow(): Boolean {

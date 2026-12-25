@@ -669,7 +669,7 @@ class PhoneService : AccessibilityService() {
                     readScreen().view
                 } catch (missing: UserNotice) {
                     if (action == "observe") {
-                        val visual = visionWatch.latestFresh(maxAgeMs = 4_000L)?.toJsonSummary()
+                        val visual = visionWatch.latestFresh(maxAgeMs = 5_000L)?.toJsonSummary()
                         return@withLock JSONObject()
                             .put("app", activePackage)
                             .put("controls", org.json.JSONArray())
@@ -681,7 +681,7 @@ class PhoneService : AccessibilityService() {
                 }
                 if (action == "observe") {
                     val base = JSONObject(turn.observe(screen, epoch, conversation.history(screen.app)))
-                    visionWatch.latestFresh(maxAgeMs = 4_000L, windowId = screen.window)?.let {
+                    visionWatch.latestFresh(maxAgeMs = 5_000L, windowId = screen.window)?.let {
                         base.put("vision", it.toJsonSummary())
                     }
                     val mem = (application as Skytaps).memory.asJson()

@@ -460,7 +460,7 @@ internal suspend fun PhoneService.visionTapTarget(goal: String, screen: Screen?,
     val maxSnapH = (120f * density).toInt()
 
     // Only trust cached live-watch coordinates when the screen pixels genuinely still match.
-    val candidateSnapshot = visionWatch.latestFresh(maxAgeMs = 2_200L, windowId = windowId)
+    val candidateSnapshot = visionWatch.latestFresh(maxAgeMs = 5_000L, windowId = windowId)
     val cachedTarget = candidateSnapshot?.findBestTarget(goal)
     val currentHash = if (cachedTarget != null) captureQuickHash(windowId) else null
     val cacheStillValid = cachedTarget != null && candidateSnapshot != null &&
