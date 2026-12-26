@@ -323,7 +323,7 @@ private fun GeminiKeyPoolSection(connection: Connection) {
             modifier = Modifier.fillMaxWidth()
         )
         Text(
-            "One key shares Voice + Vision. Extra keys rotate screen analysis separately from Voice (~1 fresh frame/sec with 5 keys). Encrypted on this device.",
+            "One key shares Voice + Vision. Extra keys enable concurrent vision workers, subject to your Gemini account quotas. A quota limit pauses requests across the key pool. Encrypted on this device.",
             color = Subtle, fontSize = 12.sp
         )
         if (!connection.busy) {

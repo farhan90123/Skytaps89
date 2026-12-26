@@ -33,15 +33,22 @@ private val paymentCredentialField = terms(
     "card (?:number|holder|expiry)", "credit card", "debit card", "routing number",
     "account (?:number|no)", "iban", "cvv", "cvc", "ssn", "tax id"
 )
+private val confirmationRequired = terms(
+    "buy", "purchase", "pay", "payment", "checkout", "place order", "confirm", "send", "send money",
+    "transfer", "delete", "uninstall", "factory reset", "wipe data", "submit", "post", "share"
+)
 private val search = terms("search", "query", "find")
 private val ambiguous = setOf(
     "", "button", "yes", "ok", "okay", "continue", "proceed", "next", "done", "save", "apply",
     "accept", "agree", "i agree", "finish", "update", "enable", "disable", "confirm", "verify", "submit"
 )
 
-/** All explicitly user-requested actions auto-run unless they touch passwords, OTPs, payment credentials, or OS permissions. */
+/** User-requested actions run unless protected data, OS permissions, or explicit confirmation is required. */
 internal fun liveDecision(step: Step, screen: Screen, geminiLive: Boolean): Decision =
     decide(step, screen, modelSensitive = false)
+
+internal fun requiresExplicitConfirmation(text: String): Boolean =
+    confirmationRequired.containsMatchIn(words(text))
 
 internal fun decide(step: Step, screen: Screen, modelSensitive: Boolean = false): Decision {
     if (step.kind !in setOf(Kind.TAP, Kind.TYPE, Kind.LONG_PRESS, Kind.APPEND_TEXT, Kind.CLEAR_TEXT, Kind.PASTE))
@@ -51,6 +58,7 @@ internal fun decide(step: Step, screen: Screen, modelSensitive: Boolean = false)
     val app = words(screen.app)
     if (item.password || protectedApp.containsMatchIn(app) || blocked.containsMatchIn(target)) return Decision.BLOCK
     if (permissionPrompt.containsMatchIn(target) && !item.editable) return Decision.BLOCK
+    if (!item.editable && confirmationRequired.containsMatchIn(target)) return Decision.REVIEW
 
     val label = words(item.label)
     if (isChrome(screen.app) && item.editable && item.viewId == "${screen.app}:id/url_bar") return Decision.RUN

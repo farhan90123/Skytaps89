@@ -69,7 +69,7 @@ class GeminiClient(context: Context) {
                 throw e
             } catch (e: UserNotice) {
                 throw e
-            } catch (_: Exception) {
+            } catch (_: UserNotice) {
                 throw UserNotice("Couldn’t access the Gemini keys on this phone. Try again.")
             }
         }
@@ -82,6 +82,15 @@ class GeminiClient(context: Context) {
         val match = pool.allEntries().firstOrNull { it.second == key }?.first ?: return
         pool.recordFailure(match, code)
         publishPoolState()
+        if (code == 429) {
+            ActionTraceBus.record(
+                TraceCategory.KEY,
+                "Gemini quota cooldown",
+                detail = "Voice requests paused for the shared account quota",
+                status = TraceStatus.WARN,
+                keyRole = "Voice"
+            )
+        }
     }
 
     /** Saves a single key (legacy API kept intact) and validates it against Gemini Flash. */
@@ -90,28 +99,42 @@ class GeminiClient(context: Context) {
         if (added == 0 && pool.isEmpty()) throw UserNotice("Enter a valid Gemini API key.")
     }
 
-    /** Adds one or multiple comma/newline-separated Gemini API keys, validating them in parallel. */
+    /** Adds one or multiple comma/newline-separated Gemini API keys, validating them without burst traffic. */
     suspend fun addKeys(raw: String): Int = withContext(Dispatchers.IO) {
+        requireRateLimitAvailable()
         val parsed = GeminiKeyPool.parseBatchKeys(raw)
         if (parsed.isEmpty()) throw UserNotice("Paste at least one Gemini API key.")
         val invalidFormat = parsed.filterNot(GeminiKeyPool::isValidFormat)
         val validFormat = parsed.filter(GeminiKeyPool::isValidFormat)
         if (validFormat.isEmpty()) throw UserNotice("No valid Gemini API key format found.")
 
-        // Validate keys concurrently for snappy setup.
-        val results = validFormat.map { candidate ->
-            async {
-                val start = System.currentTimeMillis()
-                try {
-                    verifyGeminiModel(request(geminiRequest(candidate)))
-                    candidate to (System.currentTimeMillis() - start)
-                } catch (_: Exception) {
-                    null
+        val results = mutableListOf<Pair<String, Long>>()
+        for (candidate in validFormat) {
+            requireRateLimitAvailable()
+            val start = System.currentTimeMillis()
+            try {
+                verifyGeminiModel(request(geminiRequest(candidate)))
+                results.add(candidate to (System.currentTimeMillis() - start))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: HttpStatusError) {
+                if (failure.code == 429) {
+                    pool.recordAccountRateLimit()
+                    publishPoolState()
+                    ActionTraceBus.record(
+                        TraceCategory.KEY,
+                        "Gemini setup quota cooldown",
+                        detail = "Key validation stopped after HTTP 429",
+                        status = TraceStatus.WARN,
+                        keyRole = "Setup"
+                    )
+                    throw UserNotice("Gemini usage limit reached. Wait for the quota cooldown before trying again.")
                 }
+            } catch (_: Exception) {
             }
-        }.awaitAll()
+        }
 
-        val verified = results.filterNotNull()
+        val verified = results
         if (verified.isEmpty()) {
             val detail = if (invalidFormat.isNotEmpty()) "Check key formatting and try again."
             else "Gemini rejected those key(s). Check API restrictions."
@@ -150,39 +173,47 @@ class GeminiClient(context: Context) {
         publishPoolState()
     }
 
-    /** Concurrently pings every saved key to refresh latency & health indicators. */
+    /** Pings saved keys sequentially, stopping if the provider reports an account quota limit. */
     suspend fun testAllKeys(): Int = withContext(Dispatchers.IO) {
+        requireRateLimitAvailable()
         val entries = pool.allEntries()
         if (entries.isEmpty()) return@withContext 0
-        val passed = entries.map { (id, key) ->
-            async {
-                val start = System.currentTimeMillis()
-                try {
-                    verifyGeminiModel(request(geminiRequest(key)))
-                    pool.recordSuccess(id, System.currentTimeMillis() - start)
-                    1
-                } catch (e: HttpStatusError) {
-                    pool.recordFailure(id, e.code)
-                    0
-                } catch (_: Exception) {
-                    pool.recordFailure(id, null)
-                    0
+        var passed = 0
+        for ((id, key) in entries) {
+            requireRateLimitAvailable()
+            val start = System.currentTimeMillis()
+            try {
+                verifyGeminiModel(request(geminiRequest(key)))
+                pool.recordSuccess(id, System.currentTimeMillis() - start)
+                passed++
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: HttpStatusError) {
+                pool.recordFailure(id, e.code)
+                publishPoolState()
+                if (e.code == 429) {
+                    throw UserNotice("Gemini usage limit reached. Wait for the quota cooldown before trying again.")
                 }
+            } catch (_: UserNotice) {
+                pool.recordFailure(id, null)
             }
-        }.awaitAll().sum()
+        }
         publishPoolState()
         passed
     }
 
     suspend fun apiKey(): String = withStorage {
+        requireRateLimitAvailable()
         pool.pickVoiceKey()?.second ?: throw UserNotice("Add a Gemini API key in Settings first.")
     }
 
     suspend fun nextVoiceKey(excludeKeys: Set<String>): Pair<String, String>? = withStorage {
+        requireRateLimitAvailable()
         pool.pickNextVoiceKey(excludeKeys)
     }
 
     fun keyCount(): Int = pool.size()
+    fun rateLimitCooldownRemainingMs(): Long = pool.rateLimitCooldownRemainingMs()
 
     suspend fun plan(body: JSONObject): String =
         withVisionFailover(fastLane = true, label = "Plan step") { key -> geminiText(request(geminiRequest(key, body))) }
@@ -194,13 +225,14 @@ class GeminiClient(context: Context) {
      * Resilient retry + multi-key failover engine:
      * - Urgent tasks route to FAST_TAP-pinned or lowest-latency healthy keys.
      * - Background scene analysis round-robins across WATCH-pinned / non-voice keys.
-     * - Immediately rotates to another healthy key (0ms delay) on 429, 5xx, timeout, or empty/malformed output.
+     * - Stops on 429 for the shared account quota; rotates keys for authentication, server, and network failures.
      */
     private suspend fun <T> withVisionFailover(
         fastLane: Boolean = false,
         label: String = "Gemini call",
         block: suspend (String) -> T
     ): T {
+        requireRateLimitAvailable()
         val maxAttempts = maxOf(6, pool.size() * 2)
         var lastError: Exception? = null
         val triedIds = HashSet<String>()
@@ -227,8 +259,18 @@ class GeminiClient(context: Context) {
                 throw cancelled
             } catch (httpErr: HttpStatusError) {
                 pool.recordFailure(picked.first, httpErr.code)
-                if (attempt + 1 < maxAttempts) pool.recordFailover(picked.first)
+                if (httpErr.code != 429 && attempt + 1 < maxAttempts) pool.recordFailover(picked.first)
                 publishPoolState()
+                if (httpErr.code == 429) {
+                    ActionTraceBus.record(
+                        TraceCategory.KEY,
+                        "$label quota cooldown",
+                        detail = "HTTP 429; key rotation stopped",
+                        status = TraceStatus.WARN,
+                        keyRole = roleTag
+                    )
+                    throw UserNotice("Gemini usage limit reached. Wait for the quota cooldown before trying again.")
+                }
                 val notice = UserNotice(httpErr.message)
                 lastError = notice
                 val retryable = httpErr.code in setOf(401, 403, 408, 429, 500, 502, 503, 504)
@@ -285,6 +327,12 @@ class GeminiClient(context: Context) {
             }
         }
         throw lastError ?: UserNotice("Gemini didn’t reply after several retries.")
+    }
+
+    private fun requireRateLimitAvailable() {
+        if (pool.rateLimitCooldownRemainingMs() > 0L) {
+            throw UserNotice("Gemini usage limit reached. Wait for the quota cooldown before trying again.")
+        }
     }
 
     /** Fast lightweight live screen analyzer for the staggered vision watch ring. */
@@ -465,7 +513,7 @@ class GeminiClient(context: Context) {
                             val msg = when (it.code) {
                                 400, 401, 403 -> "Gemini denied access. Check your API key and its restrictions."
                                 404 -> "The Gemini model is unavailable for this key."
-                                429 -> "Gemini usage limit reached. Rotating key…"
+                                429 -> "Gemini usage limit reached. Wait for the quota cooldown before trying again."
                                 else -> "Gemini request interrupted (HTTP ${it.code})."
                             }
                             throw HttpStatusError(it.code, msg)

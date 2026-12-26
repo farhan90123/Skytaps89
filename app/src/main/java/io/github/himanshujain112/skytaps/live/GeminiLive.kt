@@ -381,7 +381,7 @@ internal class GeminiLive(
             onFailureCode(status)
             val notice = UserNotice(when (status) {
                 401, 403 -> KEY_ERROR
-                429 -> "Gemini Live quota limit reached. Switching key…"
+                429 -> "Gemini Live quota limit reached. Try again later."
                 499, 1000 -> "Gemini Live session ended."
                 1011 -> "Gemini Live disconnected. Switching key…"
                 1007 -> "Gemini rejected the session settings. Check your model access in AI Studio."

@@ -30,6 +30,7 @@ private object ScreenshotCoordinator {
     @Volatile var lastWindowId: Int? = null
     @Volatile var lastResult: Pair<VisualFrame, Long>? = null
     const val MIN_INTERVAL_MS = 320L
+    const val CAPTURE_TIMEOUT_MS = 3_000L
 }
 
 /**
@@ -108,7 +109,9 @@ internal suspend fun PhoneService.captureFrameWithHash(
         delay(ScreenshotCoordinator.MIN_INTERVAL_MS - age)
     }
 
-    val shot = if (windowId != null) capture(windowId) else captureDisplay()
+    val shot = withTimeoutOrNull(ScreenshotCoordinator.CAPTURE_TIMEOUT_MS) {
+        if (windowId != null) capture(windowId) else captureDisplay()
+    }
     val result = shot ?: return@withLock null
     val pair = result.hardwareBuffer.use { buffer ->
         val physical = DisplayCalibration.realBounds(this)
@@ -139,8 +142,10 @@ internal suspend fun PhoneService.captureQuickHash(windowId: Int? = rootInActive
         if (age < ScreenshotCoordinator.MIN_INTERVAL_MS) {
             delay(ScreenshotCoordinator.MIN_INTERVAL_MS - age)
         }
-        val shot = if (windowId != null) capture(windowId) else captureDisplay()
-        val result = shot ?: return@withLock null
+        val shot = withTimeoutOrNull(ScreenshotCoordinator.CAPTURE_TIMEOUT_MS) {
+            if (windowId != null) capture(windowId) else captureDisplay()
+        } ?: return@withLock null
+        val result = shot
         val hash = result.hardwareBuffer.use {
             withContext(Dispatchers.Default) {
                 val hw = Bitmap.wrapHardwareBuffer(result.hardwareBuffer, result.colorSpace) ?: return@withContext null

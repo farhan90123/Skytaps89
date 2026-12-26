@@ -1,6 +1,8 @@
 package io.github.himanshujain112.skytaps.control
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ActionPolicyTest {
@@ -11,13 +13,16 @@ class ActionPolicyTest {
     private fun caption(text: String) = button(text).copy(clickable = false)
     private fun screen(vararg items: Item, app: String = "example.app") = Screen(app, 1, items.toList())
 
-    @Test fun autoRunsOrdinaryAndConsequentialActionsExceptProtectedCredentials() {
+    @Test fun confirmsIrreversibleActionsAndBlocksProtectedCredentials() {
         val flagged = tap.copy(sensitive = true)
         assertEquals(Decision.RUN, liveDecision(flagged, screen(button("Play video")), true))
         assertEquals(Decision.RUN, liveDecision(flagged, screen(button("Play video")), false))
         assertEquals(Decision.RUN, liveDecision(type.copy(sensitive = true), screen(field("Search")), true))
-        for (label in listOf("Send money", "Pay", "Delete", "Transfer", "Save changes", "Share",
-            "SEND!", "Post…", "Buy now", "Install", "Uninstall", "Sign in", "Sign out", "Submit form")) {
+        for (label in listOf("Send money", "Pay", "Delete", "Transfer", "Share", "SEND!", "Post…",
+            "Buy now", "Uninstall", "Submit form", "Confirm purchase")) {
+            assertEquals(label, Decision.REVIEW, liveDecision(flagged, screen(button(label)), true))
+        }
+        for (label in listOf("Save changes", "Install", "Sign in", "Sign out")) {
             assertEquals(label, Decision.RUN, liveDecision(flagged, screen(button(label)), true))
         }
         assertEquals(Decision.BLOCK, liveDecision(flagged, screen(button("Allow while using the app")), true))
@@ -32,6 +37,14 @@ class ActionPolicyTest {
         assertEquals(Decision.RUN, decide(tap, screen(button("Save"), caption("Set alarm"))))
         assertEquals(Decision.RUN, decide(tap, screen(button("Install"), app = "com.google.android.packageinstaller")))
         assertEquals(Decision.RUN, decide(tap, screen(button("OK"), app = "com.android.packageinstaller")))
+    }
+
+    @Test fun visionGoalsRequireConfirmationForIrreversibleActions() {
+        assertTrue(requiresExplicitConfirmation("Tap the Buy now button"))
+        assertTrue(requiresExplicitConfirmation("Confirm this order"))
+        assertTrue(requiresExplicitConfirmation("Delete the account"))
+        assertFalse(requiresExplicitConfirmation("Install the app"))
+        assertFalse(requiresExplicitConfirmation("Search for pizza"))
     }
 
     @Test fun draftsAiPromptsAndQueriesRunWithoutFalseBlocks() {

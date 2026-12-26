@@ -40,7 +40,7 @@ data class KeyStatus(
 /**
  * Thread-safe, pure-Kotlin multi-API-key pool with:
  * - Auto latency routing + manual role pinning (Auto, Voice, Fast Tap, Watch)
- * - 1 dedicated primary voice key (with instant failover if throttled/invalid)
+ * - 1 dedicated primary voice key (with failover for invalid keys; quota cooldown is shared)
  * - Fastest-key lane for urgent taps/OCR/planning & round-robin watch lane for background screen watching
  * - Rolling 60s RPM counter, failover counter, exponential backoff cooldowns, and EMA latency tracking
  */
@@ -62,6 +62,8 @@ class GeminiKeyPool(private val clock: () -> Long = System::currentTimeMillis) {
 
     private val entries = mutableListOf<Entry>()
     private var visionCursor = 0
+    private var consecutiveAccountRateLimits = 0
+    private var accountRateLimitUntilMs = 0L
 
     private fun pruneRpm(entry: Entry, now: Long) {
         val cutoff = now - 60_000L
@@ -79,6 +81,8 @@ class GeminiKeyPool(private val clock: () -> Long = System::currentTimeMillis) {
     @Synchronized
     fun loadFromJson(json: JSONObject) {
         entries.clear()
+        consecutiveAccountRateLimits = 0
+        accountRateLimitUntilMs = 0L
         val array = json.optJSONArray("keys")
         if (array != null) {
             val seen = HashSet<String>()
@@ -173,7 +177,11 @@ class GeminiKeyPool(private val clock: () -> Long = System::currentTimeMillis) {
     @Synchronized
     fun removeKey(id: String): Boolean {
         val removed = entries.removeAll { it.id == id }
-        if (entries.isEmpty()) visionCursor = 0
+        if (entries.isEmpty()) {
+            visionCursor = 0
+            consecutiveAccountRateLimits = 0
+            accountRateLimitUntilMs = 0L
+        }
         return removed
     }
 
@@ -181,6 +189,8 @@ class GeminiKeyPool(private val clock: () -> Long = System::currentTimeMillis) {
     fun clear() {
         entries.clear()
         visionCursor = 0
+        consecutiveAccountRateLimits = 0
+        accountRateLimitUntilMs = 0L
     }
 
     private fun resolveVoiceEntry(now: Long): Entry? =
@@ -211,12 +221,24 @@ class GeminiKeyPool(private val clock: () -> Long = System::currentTimeMillis) {
 
     @Synchronized
     fun minCooldownRemainingMs(): Long {
-        if (entries.isEmpty()) return 0L
+        if (entries.isEmpty()) return rateLimitCooldownRemainingMs()
         val now = clock()
         val active = entries.filter { !it.invalid }
-        if (active.isEmpty()) return 0L
-        if (active.any { it.cooldownUntilMs <= now }) return 0L
-        return active.minOf { (it.cooldownUntilMs - now).coerceAtLeast(0L) }
+        if (active.isEmpty()) return rateLimitCooldownRemainingMs()
+        val keyCooldown = if (active.any { it.cooldownUntilMs <= now }) 0L
+            else active.minOf { (it.cooldownUntilMs - now).coerceAtLeast(0L) }
+        return maxOf(keyCooldown, rateLimitCooldownRemainingMs())
+    }
+
+    @Synchronized
+    fun rateLimitCooldownRemainingMs(): Long =
+        (accountRateLimitUntilMs - clock()).coerceAtLeast(0L)
+
+    @Synchronized
+    fun recordAccountRateLimit() {
+        consecutiveAccountRateLimits++
+        val backoffMs = min(60_000L, 4_000L * (1L shl (consecutiveAccountRateLimits - 1).coerceAtMost(4)))
+        accountRateLimitUntilMs = maxOf(accountRateLimitUntilMs, clock() + backoffMs)
     }
 
     /** Urgent lane: prefers FAST_TAP-pinned healthy keys, then lowest measured latency (avoiding VOICE when N > 1). */
@@ -301,6 +323,7 @@ class GeminiKeyPool(private val clock: () -> Long = System::currentTimeMillis) {
         val entry = entries.firstOrNull { it.id == id } ?: return
         entry.successes++
         entry.consecutiveRateLimits = 0
+        consecutiveAccountRateLimits = 0
         entry.cooldownUntilMs = 0L
         entry.invalid = false
         val sample = latencyMs.coerceAtLeast(1L).toDouble()
@@ -319,7 +342,12 @@ class GeminiKeyPool(private val clock: () -> Long = System::currentTimeMillis) {
         val now = clock()
         when (httpCode) {
             401, 403 -> entry.invalid = true
-            429, 503 -> {
+            429 -> {
+                recordAccountRateLimit()
+                entry.consecutiveRateLimits++
+                entry.cooldownUntilMs = now + min(60_000L, 4_000L * (1L shl (entry.consecutiveRateLimits - 1).coerceAtMost(4)))
+            }
+            503 -> {
                 entry.consecutiveRateLimits++
                 val backoffMs = min(60_000L, 4_000L * (1L shl (entry.consecutiveRateLimits - 1).coerceAtMost(4)))
                 entry.cooldownUntilMs = now + backoffMs
@@ -338,12 +366,12 @@ class GeminiKeyPool(private val clock: () -> Long = System::currentTimeMillis) {
         val voiceId = resolveVoiceEntry(now)?.id
         return entries.map { entry ->
             pruneRpm(entry, now)
-            val remaining = ((entry.cooldownUntilMs - now).coerceAtLeast(0L) + 999L) / 1000L
+            val remaining = ((maxOf(entry.cooldownUntilMs, accountRateLimitUntilMs) - now).coerceAtLeast(0L) + 999L) / 1000L
             KeyStatus(
                 id = entry.id,
                 masked = maskKey(entry.key),
                 role = if (entry.id == voiceId) KeyRole.VOICE else KeyRole.VISION,
-                healthy = !entry.invalid && entry.cooldownUntilMs <= now,
+                healthy = !entry.invalid && entry.cooldownUntilMs <= now && accountRateLimitUntilMs <= now,
                 coolingSeconds = remaining.toInt(),
                 invalid = entry.invalid,
                 avgLatencyMs = entry.avgLatencyMs.toInt(),

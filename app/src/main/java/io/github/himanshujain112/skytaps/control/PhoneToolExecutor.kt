@@ -140,21 +140,43 @@ internal suspend fun PhoneService.runExtendedAction(
                 maxSnapWidthPx = rawMaxW,
                 maxSnapHeightPx = rawMaxH
             )
-            runCalibratedTap(
-                snapped.point,
-                snapped.snapBox,
-                screen,
-                if (duration > 0) duration else 60L,
-                CursorAccent.TAP,
-                if (snapped.label.isNotBlank()) "Tapped “${snapped.label.take(48)}”." else "Tapped target."
-            ).also {
+            val accessibleTarget = snapped.itemIndex?.let { index ->
+                screen?.let { it to index }
+            }
+            if (accessibleTarget != null) {
+                val (currentScreen, index) = accessibleTarget
+                val targetLabel = currentScreen.items[index].label
+                val after = act(currentScreen, Step(Kind.TAP, index), guard)
+                val verified = after != currentScreen
                 ActionTraceBus.record(
                     TraceCategory.TAP,
-                    it,
-                    detail = "(${snapped.point.x.toInt()},${snapped.point.y.toInt()})",
+                    "Coordinate request used Accessibility",
+                    detail = "Accessible target selected",
                     latencyMs = (System.currentTimeMillis() - startedAt).toInt(),
-                    status = TraceStatus.OK
+                    status = if (verified) TraceStatus.OK else TraceStatus.WARN,
+                    keyRole = "Accessibility"
                 )
+                if (verified) "Tapped “${targetLabel.take(48)}”." else "Tap sent; no visible change."
+            } else {
+                if (requiresExplicitConfirmation(label.ifBlank { text })) {
+                    throw UserNotice("That action needs confirmation, but no matching Accessibility control is available. Handle it on screen.")
+                }
+                runCalibratedTap(
+                    snapped.point,
+                    snapped.snapBox,
+                    screen,
+                    if (duration > 0) duration else 60L,
+                    CursorAccent.TAP,
+                    if (snapped.label.isNotBlank()) "Tapped “${snapped.label.take(48)}”." else "Tapped target."
+                ).also {
+                    ActionTraceBus.record(
+                        TraceCategory.TAP,
+                        it,
+                        detail = "(${snapped.point.x.toInt()},${snapped.point.y.toInt()})",
+                        latencyMs = (System.currentTimeMillis() - startedAt).toInt(),
+                        status = TraceStatus.OK
+                    )
+                }
             }
         }
         "long_press_xy" -> {
@@ -270,7 +292,8 @@ internal suspend fun PhoneService.runExtendedAction(
             guard()
             val ocr = app.gemini.readScreenText(frame.jpeg, focus)
             val latency = (System.currentTimeMillis() - startedAt).toInt()
-            ActionTraceBus.record(TraceCategory.OCR, "Read screen text", detail = ocr.take(90), latencyMs = latency, keyRole = "Fast")
+            ActionTraceBus.record(TraceCategory.OCR, "Read screen text", detail = "Text returned to the current request",
+                latencyMs = latency, keyRole = "Fast")
             if (ocr.isBlank()) "No readable text found on screen." else "Screen text: $ocr"
         }
         "wait_for_change" -> {
@@ -514,13 +537,31 @@ internal suspend fun PhoneService.visionTapTarget(goal: String, screen: Screen?,
         maxSnapWidthPx = maxSnapW,
         maxSnapHeightPx = maxSnapH
     )
+    ensureVisionTargetStillCurrent(screen, windowId, beforeHash, guard)
+    if (screen != null && firstSnap.itemIndex != null) {
+        val target = screen.items[firstSnap.itemIndex]
+        val after = act(screen, Step(Kind.TAP, firstSnap.itemIndex), guard)
+        val verified = after != screen
+        ActionTraceBus.record(
+            TraceCategory.TAP,
+            "Vision target used Accessibility",
+            latencyMs = (System.currentTimeMillis() - startedAt).toInt(),
+            status = if (verified) TraceStatus.OK else TraceStatus.WARN,
+            keyRole = "Accessibility"
+        )
+        return if (verified) "Tapped “${target.label.take(50)}”."
+        else "Tap sent to “${target.label.take(50)}”; the screen didn’t visibly change."
+    }
+    if (requiresExplicitConfirmation(goal)) {
+        throw UserNotice("That action needs confirmation, but no matching Accessibility control is available. Handle it on screen.")
+    }
     runCalibratedTap(firstSnap.point, firstSnap.snapBox, screen, 65L, CursorAccent.TAP, "")
     val delays1 = listOf((settleBase * 0.45).toLong().coerceAtLeast(100L), (settleBase * 0.75).toLong(), settleBase)
     if (waitForScreenChange(screen, windowId, beforeHash, guard, delays1)) {
         val elapsed = (System.currentTimeMillis() - startedAt).toInt()
         ActionTraceBus.record(
             TraceCategory.TAP,
-            "Vision tap “${goal.take(36)}”",
+            "Vision tap completed",
             detail = if (cacheStillValid) "cached dHash hit" else "zoom=${tuning.zoomMode.title}",
             latencyMs = elapsed,
             status = TraceStatus.OK,
@@ -535,6 +576,7 @@ internal suspend fun PhoneService.visionTapTarget(goal: String, screen: Screen?,
     val freshWin = rootInActiveWindow?.windowId ?: windowId
     val (freshFrame, freshHash) = captureFrameWithHash(freshWin, allowCache = false)
         ?: return "Tapped “${goal.take(50)}”. Check the screen."
+    val freshScreen = runCatching { readScreen().view }.getOrNull()
     guard()
     val retryCoarse = app.gemini.locateTarget(goal, freshFrame.jpeg)
         ?: return "Tapped “${goal.take(50)}”. Couldn’t confirm a screen change."
@@ -545,7 +587,6 @@ internal suspend fun PhoneService.visionTapTarget(goal: String, screen: Screen?,
         else DisplayCalibration.normalizedToViewportPx(retryCoarse.first, retryCoarse.second, freshFrame.viewport)
     } ?: DisplayCalibration.normalizedToViewportPx(retryCoarse.first, retryCoarse.second, freshFrame.viewport)
 
-    val freshScreen = runCatching { readScreen().view }.getOrNull()
     val refinedSnap = DisplayCalibration.snapToClickableTarget(
         raw = retryPoint,
         screen = freshScreen,
@@ -554,13 +595,14 @@ internal suspend fun PhoneService.visionTapTarget(goal: String, screen: Screen?,
         maxSnapWidthPx = maxSnapW,
         maxSnapHeightPx = maxSnapH
     )
+    ensureVisionTargetStillCurrent(freshScreen, freshWin, freshHash, guard)
     runCalibratedTap(refinedSnap.point, refinedSnap.snapBox, freshScreen, 70L, CursorAccent.RETRY, "")
     val delays2 = listOf((settleBase * 0.5).toLong().coerceAtLeast(140L), settleBase, (settleBase * 1.35).toLong())
     val changedOnRetry = waitForScreenChange(freshScreen, freshWin, freshHash, guard, delays2)
     val totalMs = (System.currentTimeMillis() - startedAt).toInt()
     ActionTraceBus.record(
         TraceCategory.TAP,
-        "Vision retry “${goal.take(34)}”",
+        "Vision tap recovery",
         detail = if (changedOnRetry) "confirmed on retry" else "no visual diff",
         latencyMs = totalMs,
         status = if (changedOnRetry) TraceStatus.RETRY else TraceStatus.WARN,
@@ -568,6 +610,21 @@ internal suspend fun PhoneService.visionTapTarget(goal: String, screen: Screen?,
     )
     return if (changedOnRetry) "Tapped “${goal.take(50)}”."
     else "Tapped “${goal.take(50)}”, but the screen didn’t visibly change."
+}
+
+private suspend fun PhoneService.ensureVisionTargetStillCurrent(
+    expectedScreen: Screen?,
+    windowId: Int?,
+    expectedHash: Long?,
+    guard: () -> Unit
+) {
+    guard()
+    if (expectedHash == null) throw UserNotice("Couldn’t verify the screen before tapping.")
+    if (expectedScreen != null && runCatching { readScreen().view }.getOrNull() != expectedScreen)
+        throw UserNotice("The screen changed while locating the target. Observe it again before tapping.")
+    val currentHash = captureQuickHash(windowId)
+    if (currentHash == null || DisplayCalibration.isScreenChanged(expectedHash, currentHash, threshold = 3))
+        throw UserNotice("The screen changed while locating the target. Observe it again before tapping.")
 }
 
 private suspend fun PhoneService.waitForScreenChange(

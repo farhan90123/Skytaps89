@@ -2,6 +2,7 @@ package io.github.himanshujain112.skytaps.control
 
 import android.app.KeyguardManager
 import io.github.himanshujain112.skytaps.Skytaps
+import io.github.himanshujain112.skytaps.gemini.GeminiKeyPool
 import io.github.himanshujain112.skytaps.intelligence.ActionTraceBus
 import io.github.himanshujain112.skytaps.intelligence.TraceCategory
 import io.github.himanshujain112.skytaps.intelligence.TraceStatus
@@ -73,9 +74,8 @@ private data class CapturedSceneFrame(
 )
 
 /**
- * Paces fresh screen frames into a bounded set of concurrent scene analyses.
- * With 5 API keys, one frame is submitted about once a second and the vision keys
- * rotate independently of the reserved voice key.
+ * Paces changed screen frames into a bounded set of concurrent scene analyses.
+ * The configured watch cadence controls captures while available workers bound requests.
  */
 internal class VisionWatchEngine(private val service: PhoneService) {
     private val gemini get() = (service.application as Skytaps).gemini
@@ -95,8 +95,14 @@ internal class VisionWatchEngine(private val service: PhoneService) {
         job = scope.launch(Dispatchers.Default) {
             val inFlight = AtomicInteger()
             val snapshotMutex = Mutex()
+            val captureMutex = Mutex()
             var nextSequence = 0L
             var appliedSequence = -1L
+            var lastSubmittedHash: Long? = null
+            var lastSubmittedWindow: Int? = null
+            var lastSubmittedApp: String? = null
+            var lastSubmittedViewport: Box? = null
+            var lastSubmittedSequence = -1L
             while (currentCoroutineContext().isActive) {
                 val tickStart = System.currentTimeMillis()
                 if (inFlight.get() < workerCount) {
@@ -129,60 +135,97 @@ internal class VisionWatchEngine(private val service: PhoneService) {
                         null
                     }
                     if (captured != null) {
-                        val sequence = nextSequence++
-                        inFlight.incrementAndGet()
-                        launch(start = CoroutineStart.UNDISPATCHED) {
-                            try {
-                                val analysis = gemini.analyzeScene(captured.frame.jpeg) ?: return@launch
-                                val mapped = analysis.targets.map { target ->
-                                    CachedVisualTarget(
-                                        label = target.label,
-                                        nx = target.x,
-                                        ny = target.y,
-                                        point = DisplayCalibration.normalizedToViewportPx(
-                                            target.x, target.y, captured.frame.viewport
-                                        )
-                                    )
-                                }
-                                snapshotMutex.withLock {
-                                    if (runGeneration == generation && sequence >= appliedSequence) {
-                                        appliedSequence = sequence
-                                        snapshotFlow.value = SceneSnapshot(
-                                            timestampMs = captured.capturedAtMs,
-                                            windowId = captured.windowId,
-                                            app = captured.app,
-                                            frameHash = captured.hash,
-                                            summary = analysis.summary,
-                                            targets = mapped,
-                                            viewport = captured.frame.viewport
-                                        )
-                                        ActionTraceBus.record(
-                                            TraceCategory.VISION,
-                                            "Scene indexed (${mapped.size} targets)",
-                                            detail = analysis.summary,
-                                            latencyMs = (System.currentTimeMillis() - captured.capturedAtMs).toInt(),
-                                            status = TraceStatus.OK,
-                                            keyRole = "Watch"
+                        val sequence = captureMutex.withLock {
+                            val changed = captured.windowId != lastSubmittedWindow ||
+                                captured.app != lastSubmittedApp ||
+                                captured.frame.viewport != lastSubmittedViewport ||
+                                DisplayCalibration.isScreenChanged(lastSubmittedHash, captured.hash, threshold = 3)
+                            if (!changed) {
+                                snapshotFlow.value?.takeIf {
+                                    it.windowId == captured.windowId &&
+                                        it.frameHash == lastSubmittedHash
+                                }?.let { snapshotFlow.value = it.copy(timestampMs = captured.capturedAtMs) }
+                                null
+                            } else {
+                                val next = nextSequence++
+                                lastSubmittedWindow = captured.windowId
+                                lastSubmittedApp = captured.app
+                                lastSubmittedViewport = captured.frame.viewport
+                                lastSubmittedHash = captured.hash
+                                lastSubmittedSequence = next
+                                next
+                            }
+                        }
+                        if (sequence != null) {
+                            inFlight.incrementAndGet()
+                            launch(start = CoroutineStart.UNDISPATCHED) {
+                                try {
+                                    val analysis = gemini.analyzeScene(captured.frame.jpeg)
+                                    if (analysis == null) {
+                                        captureMutex.withLock {
+                                            if (lastSubmittedSequence == sequence) lastSubmittedHash = null
+                                        }
+                                        return@launch
+                                    }
+                                    val mapped = analysis.targets.map { target ->
+                                        CachedVisualTarget(
+                                            label = target.label,
+                                            nx = target.x,
+                                            ny = target.y,
+                                            point = DisplayCalibration.normalizedToViewportPx(
+                                                target.x, target.y, captured.frame.viewport
+                                            )
                                         )
                                     }
+                                    snapshotMutex.withLock {
+                                        if (runGeneration == generation && sequence >= appliedSequence) {
+                                            appliedSequence = sequence
+                                            snapshotFlow.value = SceneSnapshot(
+                                                timestampMs = captured.capturedAtMs,
+                                                windowId = captured.windowId,
+                                                app = captured.app,
+                                                frameHash = captured.hash,
+                                                summary = analysis.summary,
+                                                targets = mapped,
+                                                viewport = captured.frame.viewport
+                                            )
+                                            ActionTraceBus.record(
+                                                TraceCategory.VISION,
+                                                "Scene indexed (${mapped.size} targets)",
+                                                detail = "Updated on-device screen observation",
+                                                latencyMs = (System.currentTimeMillis() - captured.capturedAtMs).toInt(),
+                                                status = TraceStatus.OK,
+                                                keyRole = "Watch"
+                                            )
+                                        }
+                                    }
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (failure: Exception) {
+                                    captureMutex.withLock {
+                                        if (lastSubmittedSequence == sequence) {
+                                            lastSubmittedHash = null
+                                        }
+                                    }
+                                    ActionTraceBus.record(
+                                        TraceCategory.VISION,
+                                        "Screen watch could not refresh",
+                                        detail = failure.javaClass.simpleName,
+                                        status = TraceStatus.FAIL,
+                                        keyRole = "Watch"
+                                    )
+                                } finally {
+                                    inFlight.decrementAndGet()
                                 }
-                            } catch (cancelled: CancellationException) {
-                                throw cancelled
-                            } catch (failure: Exception) {
-                                ActionTraceBus.record(
-                                    TraceCategory.VISION,
-                                    "Screen watch could not refresh",
-                                    detail = failure.javaClass.simpleName,
-                                    status = TraceStatus.FAIL,
-                                    keyRole = "Watch"
-                                )
-                            } finally {
-                                inFlight.decrementAndGet()
                             }
                         }
                     }
                 }
-                val cadenceMs = settings.current.watchCadenceMs.toLong().coerceIn(400L, 3_000L)
+                val adaptiveCadence = GeminiKeyPool.staggerIntervalMs(workerCount, gemini.averageVisionLatencyMs())
+                val cadenceMs = minOf(
+                    settings.current.watchCadenceMs.toLong(),
+                    adaptiveCadence
+                ).coerceIn(400L, 3_000L)
                 delay((cadenceMs - (System.currentTimeMillis() - tickStart)).coerceAtLeast(50L))
             }
         }
@@ -203,6 +246,7 @@ internal class VisionWatchEngine(private val service: PhoneService) {
     }
 
     private fun canWatchNow(): Boolean {
+        if (gemini.rateLimitCooldownRemainingMs() > 0L) return false
         if (service.privateInteraction || service.visualPlanning) return false
         if (service.getSystemService(KeyguardManager::class.java).isKeyguardLocked) return false
         val pkg = service.rootInActiveWindow?.packageName?.toString().orEmpty().lowercase()

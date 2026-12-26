@@ -115,7 +115,7 @@ class GeminiKeyPoolTest {
     }
 
     @Test
-    fun rateLimitBackoffCoolsDownAndRecoversOnSuccess() {
+    fun rateLimitBackoffRemainsSharedUntilCooldownExpires() {
         var now = 10_000L
         val pool = GeminiKeyPool { now }
         pool.addKeys(listOf(k1))
@@ -140,10 +140,31 @@ class GeminiKeyPoolTest {
 
         pool.recordSuccess(id1, 900L)
         val recovered = pool.statuses().first()
-        assertTrue(recovered.healthy)
-        assertEquals(0, recovered.coolingSeconds)
+        assertFalse(recovered.healthy)
+        assertEquals(60, recovered.coolingSeconds)
         assertEquals(900, recovered.avgLatencyMs)
         assertEquals(1, recovered.successes)
+        now += 60_000L
+        assertTrue(pool.statuses().first().healthy)
+    }
+
+    @Test
+    fun rateLimitCooldownAppliesToTheWholeConfiguredPool() {
+        var now = 10_000L
+        val pool = GeminiKeyPool { now }
+        pool.addKeys(listOf(k1, k2, k3))
+        val first = pool.allEntries()[0].first
+
+        pool.recordFailure(first, 429)
+
+        assertEquals(4_000L, pool.rateLimitCooldownRemainingMs())
+        assertEquals(4_000L, pool.minCooldownRemainingMs())
+        assertTrue(pool.statuses().all { !it.healthy && it.coolingSeconds == 4 })
+        assertEquals(k2, pool.pickVoiceKey()?.second)
+
+        now += 4_000L
+        assertEquals(0L, pool.rateLimitCooldownRemainingMs())
+        assertTrue(pool.statuses().all { it.healthy })
     }
 
     @Test
@@ -211,11 +232,11 @@ class GeminiKeyPoolTest {
         pool.recordFailure(ids[0], 429) // 4s
         pool.recordFailure(ids[1], 429) // 4s
         pool.recordFailure(ids[2], 429) // 4s
-        assertEquals(4_000L, pool.minCooldownRemainingMs())
+        assertEquals(16_000L, pool.minCooldownRemainingMs())
         now += 1_500L
-        assertEquals(2_500L, pool.minCooldownRemainingMs())
+        assertEquals(14_500L, pool.minCooldownRemainingMs())
         now += 3_000L
-        assertEquals(0L, pool.minCooldownRemainingMs())
+        assertEquals(11_500L, pool.minCooldownRemainingMs())
     }
 
     @Test

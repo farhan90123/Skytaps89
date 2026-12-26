@@ -226,7 +226,7 @@ class ListeningService : Service() {
                             throw cancelled
                         } catch (notice: UserNotice) {
                             lastNotice = notice
-                            val recoverable = lastCode in setOf(null, 401, 403, 429, 500, 502, 503, 504, 1006, 1011)
+                            val recoverable = lastCode in setOf(null, 401, 403, 500, 502, 503, 504, 1006, 1011)
                             if (!recoverable || attempt + 1 >= maxSwitches) throw notice
                             service.listening("Switching key & reconnecting…")
                             playback.interrupt()
